@@ -35,7 +35,8 @@ import re
 import sqlite3
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Protocol
 
 try:
     from aiohttp import web
@@ -628,6 +629,77 @@ except ImportError:
     _cron_trigger = None
 
 
+@dataclass(frozen=True)
+class APIServerAuthResult:
+    """Normalized auth result emitted by API-server auth backends."""
+
+    backend_name: str
+    auth_type: str
+    required: bool
+    principal_id: Optional[str] = None
+    scopes: tuple[str, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class APIServerAuthDecision:
+    """Auth backend decision wrapper.
+
+    ``error_response`` should be returned directly by handlers when present.
+    """
+
+    result: APIServerAuthResult
+    error_response: Optional["web.Response"] = None
+
+
+class APIServerAuthBackend(Protocol):
+    """Protocol for API-server auth backends."""
+
+    def authenticate(self, request: "web.Request") -> APIServerAuthDecision:
+        ...
+
+    def describe_capabilities(self) -> Dict[str, Any]:
+        ...
+
+
+class StaticBearerKeyAuthBackend:
+    """Default API auth backend preserving legacy static Bearer-key behavior."""
+
+    def __init__(self, api_key: str):
+        self._api_key = (api_key or "").strip()
+
+    def authenticate(self, request: "web.Request") -> APIServerAuthDecision:
+        result = APIServerAuthResult(
+            backend_name="static_bearer_key",
+            auth_type="bearer",
+            required=bool(self._api_key),
+        )
+
+        if not self._api_key:
+            return APIServerAuthDecision(result=result)
+
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+            if hmac.compare_digest(token, self._api_key):
+                return APIServerAuthDecision(result=result)
+
+        return APIServerAuthDecision(
+            result=result,
+            error_response=web.json_response(
+                {"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
+                status=401,
+            ),
+        )
+
+    def describe_capabilities(self) -> Dict[str, Any]:
+        return {
+            "type": "bearer",
+            "required": bool(self._api_key),
+            "backend": "static_bearer_key",
+        }
+
+
 class APIServerAdapter(BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
@@ -645,6 +717,7 @@ class APIServerAdapter(BasePlatformAdapter):
             raw_port = os.getenv("API_SERVER_PORT", str(DEFAULT_PORT))
         self._port: int = _coerce_port(raw_port, DEFAULT_PORT)
         self._api_key: str = extra.get("key", os.getenv("API_SERVER_KEY", ""))
+        self._auth_backend: APIServerAuthBackend = self._build_auth_backend(extra)
         self._cors_origins: tuple[str, ...] = self._parse_cors_origins(
             extra.get("cors_origins", os.getenv("API_SERVER_CORS_ORIGINS", "")),
         )
@@ -735,6 +808,15 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return "*" in self._cors_origins or origin in self._cors_origins
 
+    def _build_auth_backend(self, extra: Dict[str, Any]) -> "APIServerAuthBackend":
+        """Build API auth backend.
+
+        The initial seam intentionally keeps a single built-in backend that
+        mirrors existing static Bearer-key behavior.
+        """
+        _ = extra
+        return StaticBearerKeyAuthBackend(api_key=self._api_key)
+
     # ------------------------------------------------------------------
     # Auth helper
     # ------------------------------------------------------------------
@@ -747,19 +829,8 @@ class APIServerAdapter(BasePlatformAdapter):
         If no API key is configured, all requests are allowed (only when API
         server is local).
         """
-        if not self._api_key:
-            return None  # No key configured — allow all (local-only use)
-
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:].strip()
-            if hmac.compare_digest(token, self._api_key):
-                return None  # Auth OK
-
-        return web.json_response(
-            {"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
-            status=401,
-        )
+        decision = self._auth_backend.authenticate(request)
+        return decision.error_response
 
     # ------------------------------------------------------------------
     # Session header helpers
@@ -976,10 +1047,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
             "model": self._model_name,
-            "auth": {
-                "type": "bearer",
-                "required": bool(self._api_key),
-            },
+            "auth": self._auth_backend.describe_capabilities(),
             "runtime": {
                 "mode": "server_agent",
                 "tool_execution": "server",

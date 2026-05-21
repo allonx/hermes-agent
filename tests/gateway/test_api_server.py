@@ -25,6 +25,8 @@ from aiohttp.test_utils import AioHTTPTestCase, TestClient, TestServer
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
+    APIServerAuthDecision,
+    APIServerAuthResult,
     ResponseStore,
     _IdempotencyCache,
     _CORS_HEADERS,
@@ -353,6 +355,31 @@ class TestAuth:
         assert result is not None
         assert result.status == 401
 
+    def test_check_auth_delegates_to_backend(self):
+        config = PlatformConfig(enabled=True, extra={"key": "sk-test123"})
+        adapter = APIServerAdapter(config)
+
+        class DenyBackend:
+            def authenticate(self, request):
+                return APIServerAuthDecision(
+                    result=APIServerAuthResult(
+                        backend_name="deny_all",
+                        auth_type="bearer",
+                        required=True,
+                    ),
+                    error_response=web.json_response({"error": {"message": "Denied by backend"}}, status=418),
+                )
+
+            def describe_capabilities(self):
+                return {"type": "bearer", "required": True, "backend": "deny_all"}
+
+        adapter._auth_backend = DenyBackend()
+        mock_request = MagicMock()
+        mock_request.headers = {"Authorization": "Bearer sk-test123"}
+        result = adapter._check_auth(mock_request)
+        assert result is not None
+        assert result.status == 418
+
 
 # ---------------------------------------------------------------------------
 # Helpers for HTTP tests
@@ -615,6 +642,7 @@ class TestCapabilitiesEndpoint:
             assert data["model"] == "hermes-agent"
             assert data["auth"]["type"] == "bearer"
             assert data["auth"]["required"] is False
+            assert data["auth"]["backend"] == "static_bearer_key"
             assert data["runtime"]["mode"] == "server_agent"
             assert data["runtime"]["tool_execution"] == "server"
             assert data["runtime"]["split_runtime"] is False
